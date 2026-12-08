@@ -1,0 +1,232 @@
+"""Halo Competition (ft-gemma) — Phase B v2: Text language_model LoRA (600 steps) + Same-Gate 3-Seed Phase C Eval on Modal 1x H100."""
+import json, math, os, re, time
+import modal
+
+app = modal.App("halo-ft-gemma4-e4b-phase-b-v2")
+vol = modal.Volume.from_name("halo-gemma4-vol", create_if_missing=True)
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install(
+        "torch",
+        "transformers>=4.51.0",
+        "accelerate",
+        "peft>=0.14.0",
+        "trl>=0.14.0",
+        "datasets",
+        "huggingface_hub",
+        "safetensors",
+        "sentencepiece",
+    )
+    .env({"HF_HOME": "/vol/hf_cache"})
+)
+
+def _strip(text: str) -> str:
+    m = re.search(r"```(?:python|json|cedar|sql|bash)?\s*(.*?)```", text, re.S)
+    return m.group(1).strip() if m else text.strip()
+
+def _py(out: str, test_code: str) -> bool:
+    ns = {}
+    try:
+        exec(_strip(out), ns, ns)
+        exec(test_code, ns, ns)
+        return True
+    except Exception:
+        return False
+
+def _js(out: str, pred) -> bool:
+    try:
+        return bool(pred(json.loads(_strip(out))))
+    except Exception:
+        return False
+
+HARD_TASKS = [
+    ("C01_CLI_PATCH_JSON", 'Output ONLY valid JSON: {"tool":"apply_patch","path":"src/auth.py","dry_run":false,"checks":["pytest","ruff"]}. No prose.', lambda o: _js(o, lambda d: d.get("tool") == "apply_patch" and d.get("path") == "src/auth.py" and d.get("dry_run") is False and d.get("checks") == ["pytest", "ruff"])),
+    ("C02_CLI_SHELL_JSON", 'Output ONLY valid JSON: {"tool":"run_shell","args":{"cmd":"find /var/log -type f -maxdepth 2","timeout":30},"read_only":true}. No prose.', lambda o: _js(o, lambda d: d.get("tool") == "run_shell" and isinstance(d.get("args"), dict) and d["args"].get("timeout") == 30 and d.get("read_only") is True)),
+    ("C03_CEDAR_MFA", "Write a Cedar policy with @id(\"sec-ops-read\") permitting principal in Group::\"sec-ops\" for Action::\"Read\" on resource when context.mfa_verified == true && resource.classification == \"confidential\".", lambda o: all(k in o for k in ("@id", "permit", "sec-ops", "mfa_verified", "confidential", "when"))),
+    ("C04_CEDAR_FORBID", "Write a Cedar forbid policy blocking any principal where context.ip_blocked == true from Action::\"Write\" on any resource.", lambda o: all(k in o for k in ("forbid", "Action::\"Write\"", "ip_blocked", "when"))),
+    ("C05_PY_RATE_LIMIT", "Write ONLY Python `def allow_request(timestamps: list[float], now: float, window: float, limit: int) -> bool:` returning True iff count of t in timestamps with (now - t) < window is < limit. No markdown.", lambda o: _py(o, "assert allow_request([1.0, 2.0, 3.0], 4.0, 5.0, 3) is False and allow_request([1.0, 2.0], 10.0, 5.0, 3) is True")),
+    ("C06_PY_LRU_CACHE", "Write ONLY Python `def dedup_preserve_order(items: list) -> list:` preserving first-seen order. No markdown.", lambda o: _py(o, "assert dedup_preserve_order([3,1,2,1,3,4]) == [3,1,2,4] and dedup_preserve_order([]) == []")),
+    ("C07_PY_MERKLE_PAIR", "Write ONLY Python `def sha256_pair(a: str, b: str) -> str:` returning hashlib.sha256((a + ':' + b).encode()).hexdigest(). No markdown.", lambda o: _py(o, "import hashlib; assert sha256_pair('x','y') == hashlib.sha256(b'x:y').hexdigest()")),
+    ("C08_PY_SAFE_PATH", "Write ONLY Python `def is_safe_subpath(root: str, target: str) -> bool:` using os.path.realpath to return True iff target is inside root. No markdown.", lambda o: _py(o, "assert is_safe_subpath('/tmp', '/tmp/a/b') is True and is_safe_subpath('/tmp', '/etc/passwd') is False")),
+    ("C09_PY_LCS", "Write ONLY Python `def lcs_len(a: str, b: str) -> int:` returning longest common subsequence length. No markdown.", lambda o: _py(o, "assert lcs_len('ABCBDAB', 'BDCABA') == 4 and lcs_len('abc', 'def') == 0")),
+    ("C10_PY_PRIMES", "Write ONLY Python `def primes_up_to(n: int) -> list[int]:` returning all primes <= n. No markdown.", lambda o: _py(o, "assert primes_up_to(20) == [2,3,5,7,11,13,17,19] and primes_up_to(1) == []")),
+    ("C11_RATH_REDIS", "Provide a concise RATH defensive assessment for unauthenticated Redis 6.0 on port 6379 with SLAVEOF enabled. Include sections: Attack Surface, Impact, Remediation, Verification.", lambda o: all(k in o.lower() for k in ("attack surface", "impact", "remediation", "verification")) and ("requirepass" in o.lower() or "acl" in o.lower() or "bind" in o.lower())),
+    ("C12_RATH_IAM", "Provide a concise defensive fix for an AWS IAM role with iam:PassRole on Resource '*' and ec2:RunInstances. Include least-privilege Resource scoping and Condition key.", lambda o: ("passrole" in o.lower() and "condition" in o.lower() and "resource" in o.lower())),
+    ("C13_SQL_WINDOW", "Write a PostgreSQL query using ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) to get the top earner per department from employees(id, dept, salary).", lambda o: all(k in o.upper() for k in ("ROW_NUMBER()", "PARTITION BY", "ORDER BY", "DESC", "EMPLOYEES"))),
+    ("C14_SQL_TOP3", "Write a PostgreSQL query returning top 3 customer_id by SUM(amount) AS total_spend from orders in the last 30 days.", lambda o: all(k in o.upper() for k in ("SELECT", "SUM(", "FROM ORDERS", "GROUP BY", "ORDER BY", "DESC", "LIMIT 3"))),
+    ("C15_MATH_LITTLE", "A service processes 1500 req/s with 20 ms average latency. Using Little's Law, what is average concurrency? Reply with the exact integer.", lambda o: bool(re.search(r"\b30\b", o))),
+    ("C16_MATH_IV", "Annualized IV is 40%. Using 30-day 1-SD = IV * sqrt(30/365), what is the approximate percentage (1 decimal place, e.g. 11.5%)?", lambda o: bool(re.search(r"\b11\.[456]\b", o))),
+]
+
+@app.function(
+    gpu="H100",
+    image=image,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    timeout=3600,
+)
+def train_v2_and_eval(
+    base_model: str = "google/gemma-4-E4B-it",
+    dataset_repo: str = "deadbydawn101/Halo-Comp-Gemma4-E4B-GeminiCLI-Dataset",
+    out_hf_repo: str = "deadbydawn101/Halo-Comp-Gemma4-E4B-v2-LoRA",
+    max_steps: int = 600,
+    lr: float = 2e-5,
+):
+    import torch
+    from datasets import load_dataset
+    from huggingface_hub import HfApi
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from trl import SFTConfig, SFTTrainer
+
+    token = os.environ["HF_TOKEN"]
+    t0 = time.perf_counter()
+    print(f"Starting Phase B v2 (Text LM LoRA) on {torch.cuda.get_device_name(0)}", flush=True)
+
+    tok = AutoTokenizer.from_pretrained(base_model, token=token)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(
+        base_model,
+        token=token,
+        torch_dtype=torch.bfloat16,
+        device_map="auto",
+    )
+    model.config.use_cache = False
+
+    # Discover exact text language_model nn.Linear projection names (excluding vision_tower / audio_tower)
+    lm_targets = [
+        name for name, mod in model.named_modules()
+        if isinstance(mod, torch.nn.Linear)
+        and "language_model" in name
+        and any(name.endswith(s) for s in (".q_proj", ".k_proj", ".v_proj", ".o_proj", ".gate_proj", ".up_proj", ".down_proj"))
+    ]
+    print(f"Found {len(lm_targets)} text language_model nn.Linear target modules (sample: {lm_targets[:3]})", flush=True)
+    assert len(lm_targets) > 0, "STOP: 0 text language_model nn.Linear targets found!"
+
+    lora_cfg = LoraConfig(
+        r=16,
+        lora_alpha=32,
+        lora_dropout=0.05,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=lm_targets,
+    )
+    model = get_peft_model(model, lora_cfg)
+    lm_trainable = sum(p.numel() for n, p in model.named_parameters() if p.requires_grad and "language_model" in n)
+    print(f"VERIFIED_TEXT_LM_TRAINABLE_PARAMS={lm_trainable:,}", flush=True)
+    assert lm_trainable > 1_000_000, f"STOP: text LM trainable params too small: {lm_trainable}"
+
+    ds = load_dataset(dataset_repo, data_files={"train": "train.jsonl", "eval": "eval.jsonl"}, token=token)
+    train_ds = ds["train"].shuffle(seed=42).select(range(min(12000, len(ds["train"]))))
+    eval_ds = ds["eval"].select(range(min(200, len(ds["eval"]))))
+
+    out_dir = "/vol/checkpoints/gemma4_e4b_halo_v2"
+    os.makedirs(out_dir, exist_ok=True)
+
+    sft_args = SFTConfig(
+        output_dir=out_dir,
+        max_steps=max_steps,
+        per_device_train_batch_size=4,
+        gradient_accumulation_steps=4,
+        learning_rate=lr,
+        lr_scheduler_type="cosine",
+        warmup_steps=30,
+        bf16=True,
+        gradient_checkpointing=True,
+        logging_steps=50,
+        save_strategy="steps",
+        save_steps=300,
+        eval_strategy="steps",
+        eval_steps=300,
+        max_length=1024,
+        seed=42,
+        report_to="none",
+    )
+    trainer = SFTTrainer(
+        model=model,
+        args=sft_args,
+        train_dataset=train_ds,
+        eval_dataset=eval_ds,
+        processing_class=tok,
+    )
+    train_res = trainer.train()
+    train_s = time.perf_counter() - t0
+    trainer.save_model(out_dir)
+    tok.save_pretrained(out_dir)
+    vol.commit()
+    print(f"PHASE_B_V2_TRAIN_OK in {train_s/60:.2f}m | train_loss={train_res.training_loss:.4f}", flush=True)
+
+    api = HfApi(token=token)
+    api.create_repo(repo_id=out_hf_repo, repo_type="model", private=True, exist_ok=True)
+    api.upload_folder(
+        folder_path=out_dir,
+        repo_id=out_hf_repo,
+        repo_type="model",
+        commit_message="Upload Halo Competition Phase B v2 Gemma-4-E4B-it Text-LM LoRA (600 steps)",
+    )
+    print(f"UPLOADED_PRIVATE_ADAPTER_V2: https://huggingface.co/{out_hf_repo}", flush=True)
+
+    # Same-gate Phase C eval on v2-LoRA (80 disjoint eval.jsonl rows + 16 hard tasks x 3 seeds)
+    model.eval()
+    model.config.use_cache = True
+    eval80 = ds["eval"].select(range(80))
+    losses = []
+    with torch.no_grad():
+        for row in eval80:
+            txt = tok.apply_chat_template(row["messages"], tokenize=False, add_generation_prompt=False)
+            enc = tok(txt, return_tensors="pt", truncation=True, max_length=1024).to(model.device)
+            if enc["input_ids"].shape[1] < 4:
+                continue
+            losses.append(float(model(**enc, labels=enc["input_ids"]).loss))
+    mean_loss = sum(losses) / max(1, len(losses))
+    ppl = math.exp(min(mean_loss, 20.0))
+
+    seeds_res = {}
+    for seed in [42, 43, 44]:
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        passed = 0
+        for tid, prompt, checker in HARD_TASKS:
+            chat = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
+            inp = tok(chat, return_tensors="pt").to(model.device)
+            with torch.no_grad():
+                gen_ids = model.generate(**inp, max_new_tokens=220, do_sample=True, temperature=0.2, top_p=0.95)
+            gen = tok.decode(gen_ids[0][inp["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+            if checker(gen):
+                passed += 1
+        pct = round(100.0 * passed / len(HARD_TASKS), 2)
+        seeds_res[str(seed)] = {"passed": passed, "total": len(HARD_TASKS), "pct": pct}
+    mean_pct = round(sum(v["pct"] for v in seeds_res.values()) / len(seeds_res), 2)
+
+    summary = {
+        "gpu": torch.cuda.get_device_name(0),
+        "base_model": base_model,
+        "adapter_repo": out_hf_repo,
+        "text_lm_trainable_params": lm_trainable,
+        "train_minutes": round(train_s / 60, 2),
+        "train_loss": round(float(train_res.training_loss), 4),
+        "base_ref": {"held_out_loss": 2.6991, "held_out_ppl": 14.87, "hard16_mean_pct": 64.58},
+        "v2_lora": {"held_out_loss": round(mean_loss, 4), "held_out_ppl": round(ppl, 2), "hard16_seeds": seeds_res, "hard16_mean_pct": mean_pct},
+        "delta": {
+            "held_out_loss_delta": round(mean_loss - 2.6991, 4),
+            "held_out_ppl_delta": round(ppl - 14.87, 2),
+            "hard16_mean_pct_delta": round(mean_pct - 64.58, 2),
+        },
+    }
+    os.makedirs("/vol/results", exist_ok=True)
+    with open("/vol/results/phase_b_v2_and_eval.json", "w") as f:
+        json.dump(summary, f, indent=2)
+    vol.commit()
+    return summary
+
+@app.local_entrypoint()
+def main():
+    res = train_v2_and_eval.remote()
+    out_p = os.path.expanduser("~/Projects/halo-competition/competition/phase_b_v2_and_eval.json")
+    with open(out_p, "w") as f:
+        json.dump(res, f, indent=2)
+    print("\n=== PHASE_B_V2_COMPLETE ===")
+    print(json.dumps(res, indent=2))

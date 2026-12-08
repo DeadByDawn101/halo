@@ -1,45 +1,45 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: `ft-gemma`
+- Model: `google/gemma-4-E4B-it`
+- Best-use tracks: `modal`, `nebius`
+- Team lead: `@DeadByDawn101`
+- Branch of the public fork that holds the final code: `work`
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+We post-trained `google/gemma-4-E4B-it` in two stages on `NVIDIA H100 80GB HBM3` (Modal) to improve verifiable agentic tool-calling, Cedar authorization policy synthesis, Python debugging, SQL, and defensive security reasoning. Stage 1 (`v2-SFT`, `600` steps of text `language_model` LoRA, `34,881,536` trainable parameters) trained on our `91,617`-row multi-pillar dataset (`deadbydawn101/Halo-Comp-Gemma4-E4B-GeminiCLI-Dataset`), reducing held-out perplexity on 80 disjoint `eval.jsonl` rows from `14.87` to `3.12`. Stage 2 (`v3-GRPO`, `80` steps of verifiable GRPO on strictly disjoint programmatic reward tasks) lifted 3-seed held-out verifiable pass rate from `64.58%` (base) and `62.50%` (SFT) to `77.08%` (`+12.50%` over base) while keeping held-out perplexity at `3.13`.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+- Headline metric: `verifiable_task_pass_rate` (`%`, 16-task held-out verifiable suite, seeds `42, 43, 44`, `temperature=0.2`, `top_p=0.95`, `NVIDIA H100 80GB HBM3`, `--report_to=none`)
+  - Base (`google/gemma-4-E4B-it`): `64.58%` (`42: 10/16`, `43: 11/16`, `44: 10/16`)
+  - `v2-SFT` (`600` steps): `62.50%` (`42: 11/16`, `43: 9/16`, `44: 10/16`)
+  - `v3-GRPO` (`80` steps on `v2-SFT`): `77.08%` (`42: 12/16`, `43: 12/16`, `44: 13/16`; `+12.50%` vs base)
+- Secondary metric: held-out NLL and perplexity on 80 disjoint `eval.jsonl` rows
+  - Base: loss `2.6991`, perplexity `14.87`
+  - `v2-SFT`: loss `1.1382`, perplexity `3.12`
+  - `v3-GRPO`: loss `1.1398`, perplexity `3.13` (`-11.74` perplexity vs base)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+modal run competition/modal_phase_d_grpo.py
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires `1` NVIDIA H100 80GB GPU on Modal (~39 minutes for GRPO + 3-seed evaluation; ~30 minutes for Stage 1 SFT via `modal run competition/modal_phase_b_v2_and_eval.py`).
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- `google/gemma-4-E4B-it` (base model, Gemma license)
+- `https://github.com/RavenXAILabs/mlx-consciousness-vector/tree/feat/halo-super-repo` (`Apache-2.0`, commit `18f2b0d36d446c5dcb557aaa1e03c88c0331bae7`)
+- `harness-hub/UltraTerminal` (`bundles/cyber-authorization.tar.gz`, `Apache-2.0` subset)
+- `Vyber07/cyber-security` (`Apache-2.0` subset)
+- `xai-org/grok-build` (`Apache-2.0`)
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
-
-## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Evaluation covers a 16-task deterministic verifiable suite and an 80-row held-out perplexity split; full Terminal-Bench-2.0 Docker rollouts were not run on the Gemma-4 E4B checkpoint.
+- LoRA adapters target only the text `language_model` linear projections (`vision_tower` and `audio_tower` remain frozen).
