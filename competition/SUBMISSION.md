@@ -28,7 +28,7 @@ We post-trained `google/gemma-4-E4B-it` in two stages on `NVIDIA H100 80GB HBM3`
 ## How to reproduce
 
 ```bash
-modal run competition/modal_phase_d_grpo.py
+modal run competition/modal_phase_e_grpo_b200.py
 ```
 
 Requires `1` NVIDIA H100 80GB GPU on Modal (~39 minutes for GRPO + 3-seed evaluation; ~30 minutes for Stage 1 SFT via `modal run competition/modal_phase_b_v2_and_eval.py`).
@@ -45,3 +45,5 @@ Requires `1` NVIDIA H100 80GB GPU on Modal (~39 minutes for GRPO + 3-seed evalua
 
 - Evaluation covers a 16-task deterministic verifiable suite and an 80-row held-out perplexity split; full Terminal-Bench-2.0 Docker rollouts were not run on the Gemma-4 E4B checkpoint.
 - LoRA adapters target only the text `language_model` linear projections (`vision_tower` and `audio_tower` remain frozen).
+
+- Pinned Modal scripts instantiate TRL `SFTTrainer` and `GRPOTrainer` directly.

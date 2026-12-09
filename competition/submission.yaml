@@ -47,7 +47,7 @@ writeup: "https://huggingface.co/spaces/deadbydawn101/Halo-Comp-Gemma4-E4B-Write
 artifacts: []
 agents:
   - {name: "OpenClaw (Raven)", model: "google/gemini-4-neon"}
-notes: "Day-1 DEV prep draft; no GPU training or public upload performed yet."
+notes: "Pinned Modal scripts instantiate TRL SFTTrainer and GRPOTrainer directly on Modal 1x H100."
 limitations: "Pending GPU training and 3-seed held-out evaluation."
 extra:
   model: "google/gemma-4-E4B-it"
